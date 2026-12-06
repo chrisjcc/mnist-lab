@@ -288,7 +288,7 @@ train:
   max_val_batches: null
 evaluate:
   batch_size: ${param:evaluate.batch_size, 256}
-  checkpoint_path: artifacts/checkpoints/checkpoint_best.pt
+  checkpoint_path: artifacts/models/mnist_cnn/checkpoints/checkpoint_best.pt
   benchmark_warmup_runs: ${param:evaluate.benchmark_warmup_runs, 10}
   benchmark_timed_runs: ${param:evaluate.benchmark_timed_runs, 50}
   benchmark_batch_sizes: ${param:evaluate.benchmark_batch_sizes, [1, 32, 128]}
@@ -318,12 +318,13 @@ hf:
   image_path: null
   sample_index: 0
 paths:
-  artifacts_dir: artifacts
-  checkpoints_dir: artifacts/checkpoints
-  evaluation_dir: artifacts/evaluation
-  benchmarks_dir: artifacts/benchmarks
-  reports_dir: artifacts/reports
-  plots_dir: artifacts/reports/plots
+  artifacts_dir: artifacts/models/mnist_cnn
+  checkpoints_dir: artifacts/models/mnist_cnn/checkpoints
+  evaluation_dir: artifacts/models/mnist_cnn/evaluation
+  benchmarks_dir: artifacts/models/mnist_cnn/benchmarks
+  reports_dir: artifacts/models/mnist_cnn/reports
+  plots_dir: artifacts/models/mnist_cnn/reports/plots
+  logs_dir: logs
   templates_dir: templates
   docs_dir: docs
 
@@ -337,7 +338,7 @@ Notice that `train.lr` resolves to `0.005` (the CLI override), whereas non-overr
 ### Step 3.4: Resume Training from a Saved Checkpoint
 
 ```bash
-make train ARGS="train.resume_from=artifacts/checkpoints/checkpoint_last.pt train.epochs=8"
+make train ARGS="train.resume_from=artifacts/models/mnist_cnn/checkpoints/checkpoint_last.pt train.epochs=8"
 ```
 
 ### Step 3.5: Training with On-the-Fly Data Augmentation (`RandomAffine`) for Canvas Robustness
@@ -400,11 +401,13 @@ make dvc-repro
 
 ### Generated Training Artifacts
 
-- `artifacts/checkpoints/checkpoint_best.pt`: Full PyTorch training state at highest validation accuracy
-- `artifacts/checkpoints/checkpoint_last.pt`: Most recent epoch checkpoint
-- `artifacts/checkpoints/model.safetensors` & `artifacts/checkpoints/config.json`: Hugging Face Hub-ready SafeTensors weights and architecture metadata
-- `artifacts/reports/train_history.csv`: Epoch-by-epoch `train_loss`, `train_accuracy`, `val_loss`, `val_accuracy`, `lr`, and `epoch_time_sec`
-- `artifacts/reports/environment.json`: Hardware, OS, Python, PyTorch, and seed provenance
+Outputs are namespaced per architecture under `artifacts/models/<model_name>/` (default: `mnist_cnn`; for Vision Transformer via `model=transformer`: `mnist_vit`):
+
+- `artifacts/models/mnist_cnn/checkpoints/checkpoint_best.pt`: Full PyTorch training state at highest validation accuracy
+- `artifacts/models/mnist_cnn/checkpoints/checkpoint_last.pt`: Most recent epoch checkpoint
+- `artifacts/models/mnist_cnn/checkpoints/model.safetensors` & `artifacts/models/mnist_cnn/checkpoints/config.json`: Hugging Face Hub-ready SafeTensors weights and architecture metadata
+- `artifacts/models/mnist_cnn/reports/train_history.csv`: Epoch-by-epoch `train_loss`, `train_accuracy`, `val_loss`, `val_accuracy`, `lr`, and `epoch_time_sec`
+- `artifacts/models/mnist_cnn/reports/environment.json`: Hardware, OS, Python, PyTorch, and seed provenance
 
 
 ---
@@ -488,7 +491,7 @@ make sweep COUNT=5
 # 2. Initialize and execute 5 Bayesian sweep trials for Vision Transformer (ViT)
 make sweep SWEEP_CONFIG=sweeps/transformer_bayes.yaml COUNT=5
 
-# 3. Fast local 1-epoch sweep trial smoke check (< 1s)
+# 3. Fast local 1-epoch sweep trial smoke check (< 1s, always offline/disabled)
 make sweep-smoke
 ```
 
@@ -497,9 +500,10 @@ make sweep-smoke
 - `scripts/run_sweep_trial.py` receives parameters from `wandb agent` (or CLI arguments).
 - Swept hyperparameters are dynamically formatted into Hydra overrides.
 - Non-swept parameters (e.g. `model.kernel_size`, `model.hidden_dim`, `data.mean`, `data.std`) continue to pull directly from `params.yaml` (SSoT).
-- Metrics (`train/loss`, `val/loss`, `val/accuracy`) are logged epoch-by-epoch, allowing Hyperband early stopping to prune underperforming runs.
+- **Active Run Attachment & Per-Epoch Tracking**: When launched by `wandb agent`, `ExperimentTracker` automatically attaches to the active W&B sweep run (preserving run ownership across `wandb >= 0.31`) and streams `train/loss`, `val/loss`, and `val/accuracy` epoch-by-epoch so Bayesian search and Hyperband early stopping receive live feedback.
+- **Offline Smoke Isolation**: `make sweep-smoke` always runs with W&B disabled locally—even when `WANDB_MODE=online` is exported in `.env`—so smoke checks never pollute your remote W&B project.
 - **Trial Isolation & Checkpoint Preservation**: Every completed trial's checkpoint is isolated in `artifacts/sweeps/<sweep_id>/<run_id>/checkpoint_best.pt` along with its training history, preventing subsequent trials from overwriting earlier candidates.
-- **Local Sweep Ledger**: Each trial appends its metrics and hyperparameters to `artifacts/sweeps/<sweep_id>/trials.json`.
+- **Local Sweep Ledger & Custom W&B Hosts**: Each trial appends its metrics, hyperparameters, and run/sweep URLs to `artifacts/sweeps/<sweep_id>/trials.json`. Sweep reports automatically preserve custom W&B hosts (e.g., CoreWeave Forge or `WANDB_APP_URL`) before falling back to `https://wandb.ai`.
 
 #### 3. Sweep Report & Champion Promotion Quick Reference
 
@@ -513,6 +517,8 @@ make sweep-promote [SWEEP_ID=<id>]
 # 3. Promote champion model and release directly to Hugging Face Hub
 make sweep-publish-hf [SWEEP_ID=<id>] [DRY_RUN=true]
 ```
+
+> **Tip**: If you run `make sweep-smoke` or `make test` after a real sweep, pass `SWEEP_ID=<id>` explicitly to `make sweep-report`, `make sweep-promote`, or `make sweep-publish-hf` so auto-resolution does not select `smoke_sweep`.
 
 #### 4. Local Sweep Reporting
 
@@ -535,11 +541,12 @@ Output:
 To extract the highest-performing model from a sweep, synchronize your pipeline's Single Source of Truth (`params.yaml`), run held-out test evaluation, update `docs/model_card.md`, and release to Hugging Face Hub:
 
 ```bash
-# 1. Promote champion model locally:
-#    - Copies best checkpoint to artifacts/checkpoints/checkpoint_best.pt
-#    - Exports artifacts/checkpoints/model.safetensors & config.json
+# 1. Promote champion model locally into canonical Hydra paths (mnist_cnn or mnist_vit):
+#    - Copies best checkpoint to artifacts/models/mnist_cnn/checkpoints/checkpoint_best.pt
+#    - Copies training history to artifacts/models/mnist_cnn/reports/train_history.csv
+#    - Exports artifacts/models/mnist_cnn/checkpoints/model.safetensors & config.json
 #    - Updates params.yaml with champion hyperparameters (SSoT)
-#    - Runs evaluate.py and benchmark.py on test set
+#    - Runs evaluate.py and benchmark.py on the promoted champion checkpoint
 #    - Updates docs/model_card.md with winning model metrics
 make sweep-promote SWEEP_ID=c6dont3r
 
@@ -556,13 +563,13 @@ make sweep-publish-hf SWEEP_ID=c6dont3r DRY_RUN=true
 
 ### Step 5.1: Held-Out Test Set Evaluation (`N = 10,000`)
 
-Evaluate `artifacts/checkpoints/checkpoint_best.pt` on the 10,000 held-out test images:
+Evaluate `artifacts/models/mnist_cnn/checkpoints/checkpoint_best.pt` (or `mnist_vit` with `ARGS="model=transformer"`) on the 10,000 held-out test images:
 
 ```bash
 make evaluate
 ```
 
-Outputs written to `artifacts/evaluation/`:
+Outputs written to `artifacts/models/mnist_cnn/evaluation/`:
 - `test_metrics.json`: Overall accuracy, cross-entropy loss, macro/weighted precision, recall, F1, and per-class (`0`–`9`) metrics.
 - `classification_report.txt`: Formatted `scikit-learn` per-class report.
 - `confusion_matrix.csv`: `10 × 10` ground-truth vs. predicted confusion matrix.
@@ -575,7 +582,7 @@ Measure inference latency (`mean`, `std`, `p50`, `p95`, `p99` in milliseconds) a
 make benchmark
 ```
 
-Outputs written to `artifacts/benchmarks/benchmark_metrics.json`:
+Outputs written to `artifacts/models/mnist_cnn/benchmarks/benchmark_metrics.json`:
 - Parameter count (`trainable_params`, `total_params`)
 - Checkpoint size (`checkpoint_size_mb`, `safetensors_size_mb`)
 - Per-batch-size latency percentiles and throughput
@@ -607,11 +614,11 @@ make report
 ```
 
 What `make report` executes (`scripts/generate_report.py` via `mnist_pipeline.reporting.generate_all_reports()`):
-1. **`artifacts/reports/plots/loss_curve.png`**: Plots training vs. validation cross-entropy loss across epochs from `train_history.csv`.
-2. **`artifacts/reports/plots/accuracy_curve.png`**: Plots training vs. validation accuracy (%) across epochs.
-3. **`artifacts/reports/plots/confusion_matrix.png`**: Computes predictions on the 10,000 held-out test images and renders an annotated `10 × 10` confusion matrix heatmap.
-4. **`artifacts/reports/plots/sample_predictions.png`**: Runs inference on 16 test digits and renders a `4 × 4` grid with predicted labels, softmax confidence scores, and ground-truth values.
-5. **`artifacts/reports/evaluation_report.md`**: Assembles an executive summary, training progression table, test classification metrics table, CPU latency benchmark percentiles, and embeds all 4 diagnostic plots side-by-side.
+1. **`artifacts/models/mnist_cnn/reports/plots/loss_curve.png`**: Plots training vs. validation cross-entropy loss across epochs from `train_history.csv`.
+2. **`artifacts/models/mnist_cnn/reports/plots/accuracy_curve.png`**: Plots training vs. validation accuracy (%) across epochs.
+3. **`artifacts/models/mnist_cnn/reports/plots/confusion_matrix.png`**: Computes predictions on the 10,000 held-out test images and renders an annotated `10 × 10` confusion matrix heatmap.
+4. **`artifacts/models/mnist_cnn/reports/plots/sample_predictions.png`**: Runs inference on 16 test digits and renders a `4 × 4` grid with predicted labels, softmax confidence scores, and ground-truth values.
+5. **`artifacts/models/mnist_cnn/reports/evaluation_report.md`**: Assembles an executive summary, training progression table, test classification metrics table, CPU latency benchmark percentiles, and embeds all 4 diagnostic plots side-by-side.
 6. **`docs/model_card.md` & `docs/dataset_card.md`**: Jinja2-rendered Hugging Face Hub cards populated dynamically with empirical parameters and test metrics.
 
 ### Step 6.2: Compile Hyperparameter Sweep Reports & Promote Champions
@@ -622,11 +629,12 @@ When optimizing hyperparameters with Weights & Biases Bayesian sweeps, dedicated
 # 1. Compile or refresh the local Markdown sweep report from trial ledgers
 make sweep-report SWEEP_ID=c6dont3r
 
-# 2. Promote champion model locally:
-#    - Copies winning checkpoint to artifacts/checkpoints/checkpoint_best.pt
-#    - Exports artifacts/checkpoints/model.safetensors & config.json
+# 2. Promote champion model locally (into canonical Hydra paths: mnist_cnn or mnist_vit):
+#    - Copies winning checkpoint to artifacts/models/mnist_cnn/checkpoints/checkpoint_best.pt
+#    - Copies training history to artifacts/models/mnist_cnn/reports/train_history.csv
+#    - Exports artifacts/models/mnist_cnn/checkpoints/model.safetensors & config.json
 #    - Updates params.yaml with winning hyperparameters (SSoT synchronization)
-#    - Re-evaluates test metrics and re-runs latency benchmarks
+#    - Re-evaluates test metrics and re-runs latency benchmarks on the promoted champion
 #    - Re-renders docs/model_card.md with winning empirical numbers
 make sweep-promote SWEEP_ID=c6dont3r
 
@@ -876,7 +884,7 @@ Because `/artifacts/` is ignored by Git to avoid repository bloat, release asset
   ```bash
   gh auth login
   ```
-- **Local Checkpoints**: Ensure model weights are generated in `artifacts/checkpoints/` via `make train` or promoted from a sweep via `make sweep-promote SWEEP_ID=<id>`.
+- **Local Checkpoints**: Ensure model weights are generated in `artifacts/models/mnist_cnn/checkpoints/` via `make train` or promoted from a sweep via `make sweep-promote SWEEP_ID=<id>` (or `artifacts/models/mnist_vit/checkpoints/` for ViT).
 
 ---
 
@@ -893,9 +901,9 @@ RELEASE_TAG="v0.1.1"
 
 # 2. Upload model weights, configuration, and PyTorch checkpoint to the release
 gh release upload "${RELEASE_TAG}" \
-  artifacts/checkpoints/checkpoint_best.pt \
-  artifacts/checkpoints/model.safetensors \
-  artifacts/checkpoints/config.json \
+  artifacts/models/mnist_cnn/checkpoints/checkpoint_best.pt \
+  artifacts/models/mnist_cnn/checkpoints/model.safetensors \
+  artifacts/models/mnist_cnn/checkpoints/config.json \
   --clobber
 ```
 
@@ -909,10 +917,10 @@ To allow downstream users to verify file integrity after downloading:
 
 ```bash
 # Generate SHA-256 checksums
-(cd artifacts/checkpoints && sha256sum checkpoint_best.pt model.safetensors config.json > SHA256SUMS.txt)
+(cd artifacts/models/mnist_cnn/checkpoints && sha256sum checkpoint_best.pt model.safetensors config.json > SHA256SUMS.txt)
 
 # Upload checksum manifest to the release
-gh release upload "${RELEASE_TAG}" artifacts/checkpoints/SHA256SUMS.txt --clobber
+gh release upload "${RELEASE_TAG}" artifacts/models/mnist_cnn/checkpoints/SHA256SUMS.txt --clobber
 ```
 
 ---
@@ -924,8 +932,8 @@ Once uploaded, anyone can download the weights without cloning the repository or
 #### Option A: Direct Download via GitHub CLI
 
 ```bash
-# Download all assets attached to the release into artifacts/checkpoints/
-gh release download "${RELEASE_TAG}" --dir artifacts/checkpoints/
+# Download all assets attached to the release into artifacts/models/mnist_cnn/checkpoints/
+gh release download "${RELEASE_TAG}" --dir artifacts/models/mnist_cnn/checkpoints/
 ```
 
 #### Option B: Direct Download via `curl` / `wget`
