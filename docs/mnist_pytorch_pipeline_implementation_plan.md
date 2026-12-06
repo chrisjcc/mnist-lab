@@ -203,8 +203,8 @@ mnist-lab/
 - **`pyproject.toml`**:
   - Defines `[build-system]` (`setuptools>=68.0`, `wheel`), `[project]` metadata (`name = "mnist-pipeline"`, `requires-python = ">=3.11"`, core dependencies), and `[project.optional-dependencies]` (`training`, `ui`, `dev`, `all`).
   - Configures `ruff` (`line-length = 100`, Google docstring convention `D`, `E`, `F`, `W`, `I`, `N`, `UP`, `B`, `C4`, `SIM`), `mypy` (`strict = true`), and `pytest`.
-- **`requirements.txt`**:
-  - Provides direct environment installation (`pip install -r requirements.txt` and `pip install -e .`) for both local virtual environments and Docker builds.
+- **`app/requirements.txt`**:
+  - Minimal container-only inference/UI dependencies used by the Hugging Face Space `Dockerfile`; `pyproject.toml` serves as the Single Source of Truth for all repository extras (`[dev]`, `[training]`, `[ui]`, `[all]`).
 
 ### 4.2 Configuration management with Hydra (`configs/`)
 
@@ -213,22 +213,23 @@ mnist-lab/
 
 ### 4.3 Data and pipeline versioning with DVC (`dvc.yaml` & `params.yaml`)
 
-Define a 5-stage deterministic DAG in `dvc.yaml`:
+Define a 5-stage deterministic DAG in `dvc.yaml` with model-namespaced canonical artifact directories (`artifacts/models/mnist_cnn/` for CNN, `artifacts/models/mnist_vit/` for ViT):
 
 1. **`preprocess`**: Runs `python scripts/preprocess.py`, producing `data/processed/train.pt`, `data/processed/val.pt`, `data/processed/test.pt`, and `data/processed/split_metadata.json`.
-2. **`train`**: Runs `python scripts/train.py`, producing `artifacts/checkpoints/checkpoint_best.pt`, `artifacts/checkpoints/checkpoint_last.pt`, `artifacts/checkpoints/model.safetensors`, `artifacts/checkpoints/config.json`, `artifacts/reports/train_history.csv`, and `artifacts/reports/environment.json`.
-3. **`evaluate`**: Runs `python scripts/evaluate.py`, producing metrics `artifacts/evaluation/test_metrics.json` and outputs `artifacts/evaluation/classification_report.txt` and `artifacts/evaluation/confusion_matrix.csv`.
-4. **`benchmark`**: Runs `python scripts/benchmark.py`, producing `artifacts/benchmarks/benchmark_metrics.json`.
-5. **`report`**: Runs `python scripts/generate_report.py`, producing plots in `artifacts/reports/plots/`, `artifacts/reports/evaluation_report.md`, `docs/model_card.md`, and `docs/dataset_card.md`.
+2. **`train`**: Runs `python scripts/train.py`, producing `artifacts/models/mnist_cnn/checkpoints/checkpoint_best.pt`, `artifacts/models/mnist_cnn/checkpoints/checkpoint_last.pt`, `artifacts/models/mnist_cnn/checkpoints/model.safetensors`, `artifacts/models/mnist_cnn/checkpoints/config.json`, `artifacts/models/mnist_cnn/reports/train_history.csv`, and `artifacts/models/mnist_cnn/reports/environment.json`.
+3. **`evaluate`**: Runs `python scripts/evaluate.py`, producing metrics `artifacts/models/mnist_cnn/evaluation/test_metrics.json` and outputs `artifacts/models/mnist_cnn/evaluation/classification_report.txt` and `artifacts/models/mnist_cnn/evaluation/confusion_matrix.csv`.
+4. **`benchmark`**: Runs `python scripts/benchmark.py`, producing `artifacts/models/mnist_cnn/benchmarks/benchmark_metrics.json`.
+5. **`report`**: Runs `python scripts/generate_report.py`, producing plots in `artifacts/models/mnist_cnn/reports/plots/`, `artifacts/models/mnist_cnn/reports/evaluation_report.md`, `docs/model_card.md`, and `docs/dataset_card.md`.
 
 ### 4.4 Makefile workflow automation (`Makefile`)
 
-Provide self-documenting targets in `Makefile` with automatic `.venv` resolution and `PYTHONNOUSERSITE=1` isolation:
+Provide self-documenting targets in `Makefile` with automatic Conda/`.venv` resolution and `PYTHONNOUSERSITE=1` isolation:
 
 | Target | Description | Underlying command |
 | :--- | :--- | :--- |
 | `make help` | Display categorized operational commands | Echo formatted command summary |
-| `make setup` / `make install` | Install dependencies and package in editable mode | `pip install -r requirements.txt && pip install -e ".[all]"` |
+| `make install` | Install all project dependencies in editable mode | `pip install --upgrade pip && pip install -e ".[all]"` |
+| `make install-dev` / `install-training` / `install-ui` | Install targeted dependency extras | `pip install -e ".[dev]"` / `".[training]"` / `".[ui]"` |
 | `make lint` | Run `ruff` linter/formatter check and `mypy` type check | `ruff check ... && ruff format --check ... && mypy src/` |
 | `make format` | Auto-format codebase via `ruff` | `ruff check --fix ... && ruff format ...` |
 | `make test` | Execute `pytest` unit and integration test suite | `pytest tests/ -v` |
@@ -238,8 +239,11 @@ Provide self-documenting targets in `Makefile` with automatic `.venv` resolution
 | `make evaluate` | Evaluate best checkpoint on held-out test set | `python scripts/evaluate.py $(ARGS)` |
 | `make benchmark` | Run latency, throughput, and memory benchmarks | `python scripts/benchmark.py $(ARGS)` |
 | `make report` | Generate evaluation reports, plots, and HF cards | `python scripts/generate_report.py $(ARGS)` |
+| `make compare-models` | Compare CNN vs. ViT metrics and compile comparison report | `python scripts/compare_models.py $(ARGS)` |
 | `make evaluate-mve` | Adjudicate MVE baseline acceptance criteria gates | `python scripts/run_mve_evaluation.py $(ARGS)` |
 | `make pipeline` / `make dvc-repro` | Run the full pipeline via DVC | `dvc repro $(ARGS)` |
+| `make sweep` / `make sweep-smoke` | Run W&B Bayesian sweep or offline 1-epoch smoke trial | `wandb sweep` + `wandb agent` / `python scripts/run_sweep_trial.py --smoke` |
+| `make sweep-report` / `sweep-promote` / `sweep-publish-hf` | Compile sweep leaderboard, promote champion to canonical model dir, and publish to HF Hub | `python scripts/promote_sweep.py ...` |
 | `make generate-hf-cards` | Generate Model Card & Dataset Card locally | `python scripts/release_to_hf.py --card-only $(ARGS)` |
 | `make hf-upload` | Upload model, model card, dataset card & artifacts to HF Hub | `python scripts/hf_upload.py $(ARGS)` |
 | `make hf-inference` | Download model from HF Hub and run inference | `python scripts/hf_inference.py $(ARGS)` |
@@ -250,9 +254,9 @@ Provide self-documenting targets in `Makefile` with automatic `.venv` resolution
 
 ### 4.5 Experiment tracking with Weights & Biases (`src/mnist_pipeline/tracker.py`)
 
-- Initialize W&B runs in `train.py` and `evaluate.py` using settings from `configs/wandb/default.yaml`.
-- Support `wandb.mode` values of `online`, `offline`, and `disabled`.
-- Log resolved Hydra configuration, epoch-level training/validation metrics, test evaluation metrics, latency/throughput benchmarks, diagnostic plots (`loss_curve.png`, `accuracy_curve.png`, `confusion_matrix.png`, `sample_predictions.png`), and model checkpoint artifacts.
+- Initialize W&B runs in `train.py` and `evaluate.py` using settings from `configs/wandb/default.yaml`, or automatically attach to an already-active `wandb.run` (e.g., when invoked inside a W&B sweep trial) without prematurely closing the parent run.
+- Support `wandb.mode` values of `online`, `offline`, and `disabled` (with `--smoke` sweep trials forced to stay disabled locally regardless of `.env`).
+- Log resolved Hydra configuration, epoch-level training/validation metrics (`train/loss`, `val/loss`, `val/accuracy`), test evaluation metrics, latency/throughput benchmarks, diagnostic plots (`loss_curve.png`, `accuracy_curve.png`, `confusion_matrix.png`, `sample_predictions.png`), and model checkpoint artifacts.
 
 ### 4.6 Hugging Face Hub integration (`src/mnist_pipeline/hf_hub.py`)
 
@@ -268,7 +272,7 @@ Provide self-documenting targets in `Makefile` with automatic `.venv` resolution
 ### 4.7 Hugging Face Spaces interactive demo & CI/CD (`app/`, `Dockerfile`, `.github/`)
 
 - **Streamlit application (`app/app.py` and `app/streamlit_app.py`)**:
-  - Downloads and caches (`@st.cache_resource`) the trained model from the Hugging Face Model Hub (with automatic fallback to local `artifacts/checkpoints` or on-the-fly initialization so the UI never crashes in offline environments).
+  - Downloads and caches (`@st.cache_resource`) the trained model from the Hugging Face Model Hub (with automatic fallback to local `artifacts/models/<model_name>/checkpoints` or on-the-fly initialization so the UI never crashes in offline environments).
   - Supports **Draw a Digit** (interactive canvas via `streamlit-drawable-canvas`) and **Upload an Image** (PNG/JPG/JPEG with optional polarity inversion), plus sample MNIST test digits.
   - Displays the preprocessed `28 × 28` normalized tensor preview, predicted digit (`0–9`), confidence percentage, and interactive 10-class probability bar chart.
 - **Container & CI/CD Workflows**:
@@ -300,9 +304,9 @@ Documented in `docs/experiments/mve_baseline_study.md`, the MVE establishes repr
 | Gate ID | Metric | Acceptance Threshold | Verification Source |
 | :--- | :--- | :--- | :--- |
 | **Gate 1 (Data Integrity)** | Exact split sizes & class stratification | `54,000 / 6,000 / 10,000` | `data/processed/split_metadata.json` |
-| **Gate 2 (Training Convergence)** | Validation accuracy improvement & finite loss | `val_accuracy >= 98.50%` | `artifacts/reports/train_history.csv` |
-| **Gate 3 (Held-Out Test Quality)** | Test accuracy & macro F1 on 10,000 examples | `test_accuracy >= 98.50%`, `macro_f1 >= 0.985` | `artifacts/evaluation/test_metrics.json` |
-| **Gate 4 (Inference Latency & Throughput)** | Single-sample (`B=1`) P95 latency & batched (`B=128`) throughput | `latency_p95_ms <= 25.0 ms` (CPU), `throughput >= 1,000 samples/s` | `artifacts/benchmarks/benchmark_metrics.json` |
+| **Gate 2 (Training Convergence)** | Validation accuracy improvement & finite loss | `val_accuracy >= 98.50%` | `artifacts/models/mnist_cnn/reports/train_history.csv` |
+| **Gate 3 (Held-Out Test Quality)** | Test accuracy & macro F1 on 10,000 examples | `test_accuracy >= 98.50%`, `macro_f1 >= 0.985` | `artifacts/models/mnist_cnn/evaluation/test_metrics.json` |
+| **Gate 4 (Inference Latency & Throughput)** | Single-sample (`B=1`) P95 latency & batched (`B=128`) throughput | `latency_p95_ms <= 25.0 ms` (CPU), `throughput >= 1,000 samples/s` | `artifacts/models/mnist_cnn/benchmarks/benchmark_metrics.json` |
 | **Gate 5 (Artifact & Visual Completeness)** | Generated curves, confusion matrix, evaluation report & HF cards | All 4 PNG figures + Markdown reports present | `docs/experiments/figures/*.png`, `docs/model_card.md` |
 
 ---
@@ -312,7 +316,7 @@ Documented in `docs/experiments/mve_baseline_study.md`, the MVE establishes repr
 The implementation is complete when:
 
 - Parent Epic Issue and Phase Sub-Issues are created on GitHub, and each Phase is implemented, verified, and merged via a documented Pull Request.
-- `pyproject.toml` and `requirements.txt` install cleanly, and `make lint` (`ruff` + `mypy --strict`) and `make test` (`pytest`) pass with zero errors.
+- `pyproject.toml` installs cleanly via modular `make install*` targets (`app/requirements.txt` for Docker Space), and `make lint` (`ruff` + `mypy --strict`) and `make test` (`pytest`) pass with zero errors.
 - `dvc.yaml` defines the 5-stage pipeline (`preprocess`, `train`, `evaluate`, `benchmark`, `report`).
 - Hydra configs (`configs/`) manage all parameters without hardcoded drift.
 - W&B tracking (`src/mnist_pipeline/tracker.py`) logs configurations, metrics, plots, and checkpoints.

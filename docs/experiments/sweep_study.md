@@ -3,7 +3,7 @@
 **Sweep ID**: `c6dont3r`  
 **W&B Dashboard**: [https://forge.coreweave.com/wandb/rl4aa/mnist-classification/sweeps/c6dont3r](https://forge.coreweave.com/wandb/rl4aa/mnist-classification/sweeps/c6dont3r)  
 **Configuration File**: [`sweeps/cnn_bayes.yaml`](../../sweeps/cnn_bayes.yaml)  
-**Target Metric**: `val_acc` (maximize)  
+**Target Metric**: `val/accuracy` (maximize)  
 **Optimization Method**: Bayesian Search (`bayes`) + Hyperband Early Termination (`min_iter = 3`, `eta = 2`)  
 **Status**: **COMPLETED (5 / 5 Trials Finished)**
 
@@ -136,7 +136,7 @@ make sweep-report SWEEP_ID=c6dont3r
 
 ### 7.3 Promote Champion Model Locally
 
-Promoting the champion model automatically updates `params.yaml`, copies the trial checkpoint to `artifacts/checkpoints/checkpoint_best.pt`, runs test evaluation and benchmarking, and re-renders documentation:
+Promoting the champion model automatically updates `params.yaml`, copies the trial checkpoint and training history into the model's canonical Hydra directory (`artifacts/models/mnist_cnn/checkpoints/checkpoint_best.pt` and `artifacts/models/mnist_cnn/reports/train_history.csv`), runs test evaluation and benchmarking, and re-renders documentation:
 
 ```bash
 make sweep-promote SWEEP_ID=c6dont3r
