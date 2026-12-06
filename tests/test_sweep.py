@@ -69,11 +69,14 @@ def test_run_trial_smoke_execution_and_ssot_preservation() -> None:
     assert 0.0 <= summary.best_val_accuracy <= 1.0
 
     # Verify that non-swept parameters respected params.yaml defaults
+    from mnist_pipeline.config import load_params_dict
+
+    params = load_params_dict()
     cfg = load_hydra_config(overrides=["train.lr=0.003"])
     assert cfg.train.lr == pytest.approx(0.003)
-    assert cfg.train.optimizer == "adam"
+    assert cfg.train.optimizer == params["train"]["optimizer"]
     assert cfg.model.in_channels == 1
-    assert cfg.data.val_fraction == pytest.approx(0.1)
+    assert cfg.data.val_fraction == pytest.approx(params["data"]["val_fraction"])
 
 
 def test_build_hydra_overrides_transformer_parameters() -> None:
@@ -134,3 +137,79 @@ def test_transformer_sweep_yaml_validity() -> None:
     assert "embed_dim" in params
     assert "learning_rate" in params
     assert "optimizer" in params
+
+
+def test_resolve_wandb_run_mode_supports_wandb_settings() -> None:
+    """Verify _resolve_wandb_run_mode reads run.settings.mode when run.mode is absent."""
+    from types import SimpleNamespace
+
+    from scripts.run_sweep_trial import _resolve_wandb_run_mode
+
+    assert _resolve_wandb_run_mode(None) is None
+    assert (
+        _resolve_wandb_run_mode(SimpleNamespace(settings=SimpleNamespace(mode="online")))
+        == "online"
+    )
+    assert (
+        _resolve_wandb_run_mode(SimpleNamespace(settings=SimpleNamespace(mode="offline")))
+        == "offline"
+    )
+    assert _resolve_wandb_run_mode(SimpleNamespace(mode="online")) == "online"
+    assert _resolve_wandb_run_mode(SimpleNamespace(disabled=True)) == "disabled"
+
+
+def test_smoke_trial_does_not_init_wandb_when_env_online(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify --smoke trials stay local/disabled even if WANDB_MODE=online is exported."""
+    import wandb
+
+    monkeypatch.setenv("WANDB_MODE", "online")
+    monkeypatch.setattr(wandb, "run", None)
+
+    def _fail_init(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("wandb.init should not be called during smoke trials")
+
+    monkeypatch.setattr(wandb, "init", _fail_init)
+
+    summary = run_trial(cli_args={"learning_rate": 0.002, "dropout": 0.3}, smoke=True)
+    assert summary.best_epoch == 1
+
+
+def test_experiment_tracker_attaches_to_existing_active_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify ExperimentTracker attaches to an active sweep run and does not close it on finish."""
+    from types import SimpleNamespace
+
+    import wandb
+
+    from mnist_pipeline.config import WandbConfig
+    from mnist_pipeline.tracker import ExperimentTracker
+
+    logged: list[tuple[dict[str, Any], int | None]] = []
+    finished = False
+    fake_run = SimpleNamespace(id="sweep_run_123", summary={})
+
+    monkeypatch.setattr(wandb, "run", fake_run)
+    monkeypatch.setattr(
+        wandb,
+        "init",
+        lambda *a, **kw: (_ for _ in ()).throw(AssertionError("should not re-init active run")),
+    )
+    monkeypatch.setattr(wandb, "log", lambda metrics, step=None: logged.append((metrics, step)))
+
+    def _mark_finished() -> None:
+        nonlocal finished
+        finished = True
+
+    monkeypatch.setattr(wandb, "finish", _mark_finished)
+
+    tracker = ExperimentTracker(WandbConfig(enabled=True, mode="online"))
+    tracker.start()
+    assert tracker.active is True
+    tracker.log_metrics({"val/accuracy": 0.99}, step=1)
+    tracker.finish()
+
+    assert logged == [({"val/accuracy": 0.99}, 1)]
+    assert finished is False

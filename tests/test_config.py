@@ -28,13 +28,14 @@ from mnist_pipeline.utils import (
 
 
 def test_default_hydra_config_loads() -> None:
+    params = load_params_dict()
     cfg = load_hydra_config(config_dir="configs", config_name="config")
     assert isinstance(cfg, PipelineConfig)
-    assert cfg.data.batch_size == 128
-    assert cfg.data.val_fraction == pytest.approx(0.1)
+    assert cfg.data.batch_size == params["data"]["batch_size"]
+    assert cfg.data.val_fraction == pytest.approx(params["data"]["val_fraction"])
     assert cfg.model.num_classes == 10
     assert cfg.model.conv_channels == [32, 64]
-    assert cfg.train.optimizer == "adam"
+    assert cfg.train.optimizer == params["train"]["optimizer"]
     assert Path(cfg.paths.artifacts_dir) == Path("artifacts") / "models" / "mnist_cnn"
     assert (
         Path(cfg.paths.checkpoints_dir)

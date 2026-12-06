@@ -700,12 +700,26 @@ def generate_sweep_report(
 
     now_iso = datetime.datetime.now(datetime.UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
-    # Construct W&B sweep link if entity provided or discoverable
+    # Construct W&B sweep link, preserving custom W&B hosts (e.g., CoreWeave Forge) when available
     resolved_entity = entity or os.environ.get("WANDB_ENTITY", "rl4aa")
     resolved_project = project_name or os.environ.get("WANDB_PROJECT", "mnist-classification")
-    wandb_sweep_url = (
-        f"https://wandb.ai/{resolved_entity}/{resolved_project}/sweeps/{resolved_sweep_id}"
+    wandb_sweep_url: str | None = (
+        trials_raw.get("sweep_url") if isinstance(trials_raw, dict) else None
     )
+    if not wandb_sweep_url:
+        for t in ranked_trials:
+            if t.get("wandb_sweep_url"):
+                wandb_sweep_url = str(t["wandb_sweep_url"])
+                break
+            run_url = t.get("wandb_url")
+            if isinstance(run_url, str) and "/runs/" in run_url:
+                wandb_sweep_url = f"{run_url.split('/runs/', 1)[0]}/sweeps/{resolved_sweep_id}"
+                break
+    if not wandb_sweep_url:
+        base_url = (os.environ.get("WANDB_APP_URL") or "https://wandb.ai").rstrip("/")
+        wandb_sweep_url = (
+            f"{base_url}/{resolved_entity}/{resolved_project}/sweeps/{resolved_sweep_id}"
+        )
 
     lines: list[str] = [
         f"# 🧹 Hyperparameter Sweep Report: `{resolved_sweep_id}`",

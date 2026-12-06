@@ -207,15 +207,42 @@ def promote_champion(
         float(champion.get("best_val_accuracy", 0.0)),
     )
 
-    # 1. Promote Checkpoint
+    # 1. Build Hydra overrides & resolve target model configuration
     repo_root = Path(__file__).resolve().parent.parent
+    overrides: list[str] = []
+    raw_model = champion_params.get("model")
+    if isinstance(raw_model, str) and raw_model.strip():
+        normalized_model = (
+            "transformer" if raw_model.strip().lower() == "vit" else raw_model.strip()
+        )
+        overrides.append(f"model={normalized_model}")
+    if model_repo:
+        overrides.append(f"hf.repo_id={model_repo}")
+    if dataset_repo:
+        overrides.append(f"hf.dataset_repo_id={dataset_repo}")
+    if dry_run or not publish_hf:
+        overrides.append("hf.dry_run=true")
+
+    pre_cfg: PipelineConfig = load_hydra_config(overrides=overrides)
+    canonical_ckpt_dir = Path(pre_cfg.paths.checkpoints_dir)
+    if not canonical_ckpt_dir.is_absolute():
+        canonical_ckpt_dir = repo_root / canonical_ckpt_dir
+    canon_reports_dir = Path(pre_cfg.paths.reports_dir)
+    if not canon_reports_dir.is_absolute():
+        canon_reports_dir = repo_root / canon_reports_dir
+
+    # Locate champion trial checkpoint before mutating canonical artifacts or params.yaml
     ckpt_raw = champion.get("checkpoint_path")
     trial_ckpt = (
         Path(ckpt_raw) if ckpt_raw else (sweep_dir / champion_run_id / "checkpoint_best.pt")
     )
     if not trial_ckpt.exists():
-        fallback_ckpt = repo_root / "artifacts" / "checkpoints" / "checkpoint_best.pt"
-        if fallback_ckpt.exists():
+        fallback_candidates = [
+            canonical_ckpt_dir / "checkpoint_best.pt",
+            repo_root / "artifacts" / "checkpoints" / "checkpoint_best.pt",
+        ]
+        fallback_ckpt = next((p for p in fallback_candidates if p.exists()), None)
+        if fallback_ckpt is not None:
             LOGGER.warning(
                 "Trial checkpoint not found at '%s'; falling back to existing canonical checkpoint '%s'.",
                 trial_ckpt,
@@ -225,7 +252,14 @@ def promote_champion(
         else:
             raise FileNotFoundError(f"Champion checkpoint not found at '{trial_ckpt}'.")
 
-    canonical_ckpt_dir = repo_root / "artifacts" / "checkpoints"
+    # 2. Update params.yaml SSoT first so downstream Hydra evaluation config matches champion
+    if update_ssot:
+        params_file = repo_root / "params.yaml"
+        update_params_yaml(params_file, champion_params)
+
+    cfg: PipelineConfig = load_hydra_config(overrides=overrides)
+
+    # 3. Promote Checkpoint into canonical Hydra checkpoints directory
     canonical_ckpt_dir.mkdir(parents=True, exist_ok=True)
     canonical_ckpt = canonical_ckpt_dir / "checkpoint_best.pt"
     if trial_ckpt.resolve() != canonical_ckpt.resolve():
@@ -234,11 +268,10 @@ def promote_champion(
     else:
         LOGGER.info("Checkpoint already in place at %s", canonical_ckpt)
 
-    # Promote train history if available
+    # Promote train history into canonical Hydra reports directory if available
     hist_raw = champion.get("history_path")
     trial_hist = Path(hist_raw) if hist_raw else (sweep_dir / champion_run_id / "train_history.csv")
     if trial_hist.exists():
-        canon_reports_dir = repo_root / "artifacts" / "reports"
         canon_reports_dir.mkdir(parents=True, exist_ok=True)
         canon_hist = canon_reports_dir / "train_history.csv"
         if trial_hist.resolve() != canon_hist.resolve():
@@ -247,18 +280,13 @@ def promote_champion(
         else:
             LOGGER.info("Train history already in place at %s", canon_hist)
 
-    # 2. Update params.yaml SSoT
-    if update_ssot:
-        params_file = repo_root / "params.yaml"
-        update_params_yaml(params_file, champion_params)
-
-    # 3. Export safetensors and config.json for pretrained loading
+    # 4. Export safetensors and config.json into canonical Hydra checkpoints directory
     dev = resolve_device("cpu")
     model, _ = load_checkpoint(canonical_ckpt, device=dev)
     model.save_pretrained(canonical_ckpt_dir)
     LOGGER.info("Exported model.safetensors and config.json in %s", canonical_ckpt_dir)
 
-    # 4. Generate local sweep report
+    # 5. Generate local sweep report
     report_file = generate_sweep_report(
         sweep_id=resolved_sweep_id,
         sweeps_dir=root_sweeps,
@@ -276,24 +304,15 @@ def promote_champion(
         "sweep_report": str(report_file),
     }
 
-    # 5. Evaluate and benchmark champion model
+    # 6. Evaluate and benchmark promoted champion model
     if evaluate_model:
         LOGGER.info("Running held-out test evaluation on promoted champion...")
-        overrides: list[str] = []
-        if model_repo:
-            overrides.append(f"hf.repo_id={model_repo}")
-        if dataset_repo:
-            overrides.append(f"hf.dataset_repo_id={dataset_repo}")
-        if dry_run or not publish_hf:
-            overrides.append("hf.dry_run=true")
-
-        cfg: PipelineConfig = load_hydra_config(overrides=overrides)
-        test_summary = evaluate_checkpoint(cfg)
+        test_summary = evaluate_checkpoint(cfg, checkpoint_path=canonical_ckpt)
         LOGGER.info(
             "Champion test evaluation: test_accuracy=%.4f",
             test_summary.get("test_acc", test_summary.get("test_accuracy", 0.0)),
         )
-        bench_summary = benchmark_checkpoint(cfg)
+        bench_summary = benchmark_checkpoint(cfg, checkpoint_path=canonical_ckpt)
         LOGGER.info("Champion latency benchmark complete.")
 
         report_outputs = generate_all_reports(
@@ -306,7 +325,7 @@ def promote_champion(
         result_summary["benchmark_metrics"] = bench_summary
         result_summary["model_card"] = report_outputs.get("model_card")
 
-        # 6. Publish to Hugging Face Hub
+        # 7. Publish to Hugging Face Hub
         if publish_hf:
             LOGGER.info("Publishing promoted champion to Hugging Face Hub (dry_run=%s)...", dry_run)
             hf_res = upload_to_hf_hub(cfg)
