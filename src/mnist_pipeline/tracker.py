@@ -37,13 +37,26 @@ class ExperimentTracker:
         self.job_type = job_type
         self._run: Any = None
         self.active: bool = False
+        self._owns_run: bool = False
 
     def start(self) -> None:
-        """Initialize the underlying W&B run if enabled."""
+        """Initialize the underlying W&B run if enabled, or attach to an active run."""
         mode = self.cfg.mode.lower()
         if not self.cfg.enabled or mode == "disabled":
             logger.info("W&B tracking disabled (enabled=%s, mode=%s)", self.cfg.enabled, mode)
             self.active = False
+            self._owns_run = False
+            return
+
+        if wandb.run is not None:
+            self._run = wandb.run
+            self.active = True
+            self._owns_run = False
+            logger.info(
+                "Attached to active W&B run (id=%s, mode=%s)",
+                getattr(self._run, "id", "unknown"),
+                mode,
+            )
             return
 
         config_payload = config_to_dict(self.full_cfg) if self.full_cfg is not None else {}
@@ -56,14 +69,16 @@ class ExperimentTracker:
                 mode=mode,  # type: ignore[arg-type]
                 job_type=self.job_type,
                 config=config_payload,
-                reinit=True,
+                reinit="finish_previous",
             )
             self.active = self._run is not None
+            self._owns_run = self.active
             logger.info("Initialized W&B run (project=%s, mode=%s)", self.cfg.project, mode)
         except Exception as exc:
             logger.warning("Failed to initialize W&B (%s); continuing with tracking disabled.", exc)
             self._run = None
             self.active = False
+            self._owns_run = False
 
     def log_metrics(self, metrics: dict[str, float | int], step: int | None = None) -> None:
         """Log scalar metrics to the active W&B run.
@@ -139,13 +154,15 @@ class ExperimentTracker:
             logger.warning("Failed to log artifact '%s' to W&B: %s", name, exc)
 
     def finish(self) -> None:
-        """Close the active W&B run cleanly."""
+        """Close the active W&B run cleanly if owned by this tracker."""
         if not self.active or self._run is None:
             return
         try:
-            wandb.finish()
+            if self._owns_run:
+                wandb.finish()
         except Exception as exc:
             logger.warning("Error while finishing W&B run: %s", exc)
         finally:
             self._run = None
             self.active = False
+            self._owns_run = False

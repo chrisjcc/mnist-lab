@@ -122,7 +122,7 @@ def test_update_params_yaml(tmp_path: Path) -> None:
 def test_find_latest_sweep_dir_and_promote_champion(
     setup_and_teardown_test_sweep: str,
 ) -> None:
-    """Verify that champion model promotion exports safetensors, updates reports, and handles dry-run."""
+    """Verify champion promotion writes to Hydra canonical model dir and exports safetensors."""
     sweep_id = setup_and_teardown_test_sweep
     latest_sweep = find_latest_sweep_dir(Path("artifacts") / "sweeps")
     assert latest_sweep.exists()
@@ -134,9 +134,56 @@ def test_find_latest_sweep_dir_and_promote_champion(
     )
     assert res["sweep_id"] == sweep_id
     assert "champion_run_id" in res
-    assert Path(res["promoted_checkpoint"]).exists()
 
-    # Check that safetensors and config.json exist
-    ckpt_dir = Path("artifacts") / "checkpoints"
-    assert (ckpt_dir / "model.safetensors").exists()
-    assert (ckpt_dir / "config.json").exists()
+    promoted_ckpt = Path(res["promoted_checkpoint"])
+    assert promoted_ckpt.exists()
+
+    # Verify promotion targeted the Hydra-resolved canonical model checkpoints directory
+    expected_ckpt_dir = (Path("artifacts") / "models" / "mnist_cnn" / "checkpoints").resolve()
+    assert promoted_ckpt.parent.resolve() == expected_ckpt_dir
+    assert (expected_ckpt_dir / "model.safetensors").exists()
+    assert (expected_ckpt_dir / "config.json").exists()
+
+    # Verify promoted checkpoint matches the champion trial's isolated checkpoint bytes
+    champion_trial_ckpt = (
+        Path("artifacts") / "sweeps" / sweep_id / res["champion_run_id"] / "checkpoint_best.pt"
+    )
+    assert promoted_ckpt.read_bytes() == champion_trial_ckpt.read_bytes()
+
+
+def test_generate_sweep_report_preserves_custom_wandb_host(tmp_path: Path) -> None:
+    """Verify sweep report derives dashboard URL from custom W&B host (e.g. CoreWeave Forge)."""
+    import json
+
+    sweep_id = "custom_host_sweep"
+    sweep_dir = tmp_path / sweep_id
+    sweep_dir.mkdir(parents=True)
+    (sweep_dir / "trials.json").write_text(
+        json.dumps(
+            {
+                "sweep_id": sweep_id,
+                "trials": [
+                    {
+                        "run_id": "abc123",
+                        "run_name": "test-run-1",
+                        "sweep_id": sweep_id,
+                        "params": {"learning_rate": 0.001, "optimizer": "adam", "dropout": 0.2},
+                        "best_val_accuracy": 0.985,
+                        "best_val_loss": 0.045,
+                        "best_epoch": 5,
+                        "total_epochs": 5,
+                        "checkpoint_path": str(sweep_dir / "abc123" / "checkpoint_best.pt"),
+                        "wandb_url": "https://forge.coreweave.com/wandb/rl4aa/mnist-classification/runs/abc123",
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    out_report = tmp_path / "sweep_report.md"
+    generate_sweep_report(sweep_id=sweep_id, sweeps_dir=tmp_path, output_path=out_report)
+    content = out_report.read_text(encoding="utf-8")
+    assert (
+        f"https://forge.coreweave.com/wandb/rl4aa/mnist-classification/sweeps/{sweep_id}" in content
+    )
